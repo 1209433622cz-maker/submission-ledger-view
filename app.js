@@ -7,12 +7,18 @@ const drawer = document.querySelector("#drawer");
 const toast = document.querySelector("#toast");
 const menu = document.querySelector("#menu");
 const uiVersion = document.querySelector('meta[name="ledger-ui-version"]')?.content;
+const publicView = Boolean(window.githubLedger);
 const iconCodes = {
   home: "\uE80F", mail: "\uE715", globe: "\uE774", settings: "\uE713", sync: "\uE72C",
   search: "\uE721", add: "\uE710", document: "\uE8A5", clock: "\uE823", tasks: "\uE9D5",
   download: "\uE896", close: "\uE711", menu: "\uE700", link: "\uE71B", edit: "\uE70F",
 };
 const views = { overview: "投稿总览", works: "稿件时间线", journals: "期刊指标", mail: "邮件动态", platforms: "投稿平台", settings: "设置与备份" };
+if (publicView) {
+  views.mail = "邮件摘要";
+  delete views.platforms;
+  delete views.settings;
+}
 const viewIcons = { overview: "home", works: "document", journals: "tasks", mail: "mail", platforms: "globe", settings: "settings" };
 const sources = { screenshot: "截图", dashboard: "出版社页面", mail: "本地邮件", publication: "发表记录",
   manual: "手动记录", local_manuscript: "本机稿件", local_thread: "本机 Codex 聊天" };
@@ -64,12 +70,13 @@ function external(url) {
 }
 
 function button(label, action, { style = "", glyph = "", id = "", value = "", type = "button", disabled = false } = {}) {
+  if (publicView && actionsRequiringWindows.has(action)) return "";
   disabled ||= Boolean(state?.online && !state.online.connected && actionsRequiringWindows.has(action));
   return `<button type="${type}" class="button ${style}" data-action="${action}"${id ? ` data-id="${escape(id)}"` : ""}${value ? ` data-value="${escape(value)}"` : ""}${disabled ? " disabled" : ""}>${glyph ? icon(glyph) : ""}${escape(label)}</button>`;
 }
 
 function link(label, url, { glyph = "", style = "", local = false } = {}) {
-  if (local && window.githubLedger) return button(label, "github-download", { value: url, glyph, style });
+  if (local && publicView) return "";
   const destination = local ? escape(url) : external(url);
   if (!destination) return "";
   return `<a class="button ${style}" href="${destination}"${local ? "" : ' target="_blank" rel="noopener noreferrer"'}>${glyph ? icon(glyph) : ""}${escape(label)}</a>`;
@@ -294,12 +301,12 @@ function renderRail() {
           ${key === "mail" && count ? `<span class="nav-count" aria-label="${count} 封待核对邮件">${count}</span>` : ""}
         </a>`).join("")}
     </nav>
-    <div class="rail-footer">
+    ${publicView ? "" : `<div class="rail-footer">
       <a href="${external(state.orcid.url)}" target="_blank" rel="noopener noreferrer">
         <span class="orcid-icon" aria-hidden="true">iD</span>
         <span><strong>ORCID</strong><small>${escape(state.orcid.id)}</small></span>
       </a>
-    </div>`;
+    </div>`}`;
   document.querySelector("#breadcrumb").textContent = views[view()];
   const date = document.querySelector("#today");
   date.dateTime = state.today;
@@ -333,7 +340,8 @@ function overview() {
   const stages = [["editorial", "indigo"], ["review", "blue"], ["author", "amber"]].map(([id, tone]) =>
     [state.status_groups[id].label, tone, active.filter(row => state.statuses[row.status].group === id).length]);
   stages.push(["其他阶段", "neutral", active.filter(row => !state.statuses[row.status].group).length]);
-  const recent = pending.find(item => item.kind === "action" || item.kind === "decision") || pending[0];
+  const recent = publicView ? state.mail[0]
+    : pending.find(item => item.kind === "action" || item.kind === "decision") || pending[0];
   const checked = state.scan?.checked_at;
   return `
     ${heading("投稿总览", `${journals} 本期刊 · ${platforms} 个投稿平台`,
@@ -343,7 +351,8 @@ function overview() {
       ${metric("全部投稿", state.submissions.length, `${new Set(state.submissions.map(row => row.work_key)).size} 组稿件`, "document", "indigo", "filter", "all")}
       ${metric("在途投稿", active.length, "初筛、编辑及审稿中", "clock", "blue", "filter", "active")}
       ${metric("作者待办", actionable.length, "返修、补件与自设待办", "tasks", "amber", "filter", "action")}
-      ${metric("待核对邮件", pending.length, state.scan?.stores ? `来自 ${state.scan.stores} 份本地缓存` : "来自 MailMaster 本地缓存", "mail", "violet", "show-mail")}
+      ${publicView ? metric("邮件摘要", state.mail.length, "已关联稿件的来信", "mail", "violet", "show-mail")
+        : metric("待核对邮件", pending.length, state.scan?.stores ? `来自 ${state.scan.stores} 份本地缓存` : "来自 MailMaster 本地缓存", "mail", "violet", "show-mail")}
     </div>
     <div class="insights">
       <section class="panel insight" aria-labelledby="stage-heading">
@@ -356,23 +365,24 @@ function overview() {
           `<span class="tone-${tone}"><i aria-hidden="true"></i>${name}<strong>${count}</strong></span>`).join("")}</div>
       </section>
       <section class="panel insight" aria-labelledby="latest-heading">
-        <div class="insight-header"><h2 id="latest-heading">邮件动态</h2>
+        <div class="insight-header"><h2 id="latest-heading">${views.mail}</h2>
           ${checked ? `<time datetime="${escape(checked)}">检查于 ${escape(localMoment(checked).slice(5))}</time>` : ""}
         </div>
         <div class="latest-mail">
           ${recent ? `<button class="text-button latest-subject" data-action="mail-detail" data-id="${recent.id}" title="${escape(recent.subject)}">${escape(recent.subject)}</button>
               <span class="fine">${escape(localDay(recent.sent_at))} · ${recent.kind === "decision" ? "编辑决定" : recent.kind === "action" ? "需核对操作" : "投稿通知"}</span>`
-            : `<p class="fine">${checked ? "当前没有待核对的投稿邮件。" : "可从本机缓存查找投稿通知和编辑决定。"}</p>`}
+            : `<p class="fine">${publicView ? "暂无投稿来信摘要。" : checked ? "当前没有待核对的投稿邮件。" : "可从本机缓存查找投稿通知和编辑决定。"}</p>`}
         </div>
       </section>
     </div>
     <section class="panel table-panel" aria-labelledby="records-heading">
       <div class="panel-title"><div><h2 id="records-heading">投稿记录</h2>
-        <p class="fine">本轮官网已核对 ${portalVerified} / ${portalScope}</p></div>
+        <p class="fine">${publicView ? `更新于 ${escape(localMoment(state.online.synced_at))}（香港时间）`
+          : `本轮官网已核对 ${portalVerified} / ${portalScope}`}</p></div>
         ${link("导出 CSV", "/api/export.csv", { local: true, glyph: "download", style: "small" })}
       </div>
       <div class="table-filters">
-        <label class="search">${icon("search")}<input id="submission-search" type="search" aria-label="搜索投稿" placeholder="搜索题名、期刊或稿号" value="${escape(tableFilter.query)}"></label>
+        <label class="search">${icon("search")}<input id="submission-search" type="search" aria-label="搜索投稿" placeholder="${publicView ? "搜索题名或期刊" : "搜索题名、期刊或稿号"}" value="${escape(tableFilter.query)}"></label>
         <select id="platform-filter" aria-label="筛选投稿平台">${selectOptions(platformEntries(), tableFilter.platform, "全部平台")}</select>
         <select id="status-filter" aria-label="筛选主阶段或子状态">${statusFilterOptions()}</select>
         <select id="sort-filter" aria-label="排序">${selectOptions([["recent", "最新记录"], ["submitted", "投稿日期"], ["title", "题名排序"], ["jif", "IF 从高到低"]], tableFilter.sort)}</select>
@@ -411,7 +421,7 @@ function submissionRow(row) {
     <td class="authorship-column"><span class="authorship-tag ${row.authorship?.roles.length ? "" : "is-pending"}">${escape(row.authorship?.label || "待核实")}</span></td>
     <td class="journal-column">${escape(row.journal || "期刊待补充")}<span class="secondary-line">${escape(state.platforms[row.platform].name)}</span>
       ${journalSummary(row.journal)}</td>
-    <td class="status-column">${recordStatus(row)}<span class="secondary-line">${checkSummary(row.id)}</span></td>
+    <td class="status-column">${recordStatus(row)}${publicView ? "" : `<span class="secondary-line">${checkSummary(row.id)}</span>`}</td>
     <td class="date-cell submitted-column">${escape(row.submitted_on || "—")}</td>
     <td class="updated-column"><span class="${stageDate ? "date-cell" : "fine"}" title="${escape(row.status_relative || sources[row.status_source])}">${escape(dateText)}</span></td>
   </tr>`;
@@ -427,7 +437,8 @@ function renderTable() {
     unverified: state.submissions.filter(row => portalCheckIds.has(row.id) && !verifiedThisRound(row.id)),
   };
   const tabs = [["all", "全部", all], ["active", "在途", active], ["closed", "已结束或归档", closed],
-    ["action", "待办", action], ["unverified", "本轮官网待核对", unverified]];
+    ["action", "待办", action]];
+  if (!publicView) tabs.push(["unverified", "本轮官网待核对", unverified]);
   document.querySelector("#record-tabs").innerHTML = tabs.map(([key, label, rows]) =>
     tab(label, rows.length, tableFilter.tab === key, "filter", key)).join("");
   const selected = tabs.find(([key]) => key === tableFilter.tab)[2];
@@ -461,8 +472,9 @@ function mailView() {
   const scan = state.scan;
   const audit = state.mail_audit?.latest;
   return `
-    ${heading("邮件动态", "MailMaster 本地缓存", button("立即检查", "scan", { glyph: "sync", style: "primary", disabled: scanInProgress }))}
-    <div class="panel mail-meta">
+    ${heading(views.mail, publicView ? `${state.mail.length} 条已关联稿件的来信摘要` : "MailMaster 本地缓存",
+      button("立即检查", "scan", { glyph: "sync", style: "primary", disabled: scanInProgress }))}
+    ${publicView ? "" : `<div class="panel mail-meta">
       <span class="mail-glyph tone-green">${icon("mail")}</span>
       <div><strong>${scan?.stores ? `已读取 ${scan.stores} 份邮箱缓存` : "等待首次检查"}</strong>
         <p class="fine">${scan?.checked_at ? `上次成功检查 ${escape(localMoment(scan.checked_at))}（香港时间）` : "检查后会在这里列出来信。"}${scan?.screened ? ` · 扫描 ${scan.screened.toLocaleString("zh-CN")} 条缓存记录` : ""}</p>
@@ -479,16 +491,17 @@ function mailView() {
         ${audit.history_only ? ` · ${audit.history_only} 封保留历史证据` : ""}
         ${audit.discrepancies ? ` · ${audit.discrepancies} 封需进一步核对` : ""}` : ""}
       ${audit.events ? ` · 补入 ${audit.events} 封` : ""}${audit.submissions ? ` · 补建 ${audit.submissions} 次投稿` : ""}</div>`
-      : state.mail_audit?.new ? `<div class="callout mail-audit"><strong>历史补检</strong> · 恢复 ${state.mail_audit.new} 封投稿相关来信${state.mail_audit.duplicates ? ` · 识别 ${state.mail_audit.duplicates} 封转发副本` : ""}</div>` : ""}
+      : state.mail_audit?.new ? `<div class="callout mail-audit"><strong>历史补检</strong> · 恢复 ${state.mail_audit.new} 封投稿相关来信${state.mail_audit.duplicates ? ` · 识别 ${state.mail_audit.duplicates} 封转发副本` : ""}</div>` : ""}`}
     <section class="panel table-panel" aria-label="投稿邮件">
       <div class="table-filters mail-controls">
-        <label class="search">${icon("search")}<input id="mail-search" type="search" aria-label="搜索邮件" placeholder="搜索主题、期刊或稿号" value="${escape(mailFilter.query)}"></label>
+        <label class="search">${icon("search")}<input id="mail-search" type="search" aria-label="搜索邮件" placeholder="${publicView ? "搜索题名、期刊或邮件类别" : "搜索主题、期刊或稿号"}" value="${escape(mailFilter.query)}"></label>
         <select id="mail-category" aria-label="筛选邮件">${selectOptions(
-          [["action", "决定与操作"], ["linked", "已关联稿件"], ["unlinked", "待匹配稿件"]], mailFilter.category, "全部来信"
+          publicView ? [["action", "决定与操作"]]
+            : [["action", "决定与操作"], ["linked", "已关联稿件"], ["unlinked", "待匹配稿件"]], mailFilter.category, "全部来信"
         )}</select>
         <select id="mail-order" aria-label="邮件排序">${selectOptions([["date", "按来信日期"], ["found", "按发现顺序"]], mailFilter.order)}</select>
       </div>
-      <div id="mail-tabs" class="tabs" aria-label="邮件范围"></div>
+      ${publicView ? "" : '<div id="mail-tabs" class="tabs" aria-label="邮件范围"></div>'}
       <div id="mail-types" class="mail-type-filters" role="group" aria-label="按处理事项筛选"></div>
       <div id="mail-results"></div>
     </section>`;
@@ -569,7 +582,7 @@ function mailRow(item, row, classification) {
   return `<li class="mail-item">
     <span class="mail-glyph tone-${followup ? "amber" : "indigo"}">${icon("mail")}</span>
     <div><div class="mail-subject"><button type="button" class="text-button" data-action="mail-detail" data-id="${item.id}">${escape(item.subject)}</button></div>
-      <div class="mail-info">${escape(match)} · ${escape(item.domain)}${item.manuscript_no ? ` · ${escape(item.manuscript_no)}` : ""}${item.folder && item.folder !== "收件箱" ? ` · ${escape(item.folder)}` : ""}</div>
+      <div class="mail-info">${[match, item.domain, item.manuscript_no, item.folder !== "收件箱" && item.folder].filter(Boolean).map(escape).join(" · ")}</div>
       ${details.length ? `<div class="fine">${escape(details.join(" · "))}</div>` : ""}
       ${review ? `<div class="fine">${escape(review.label)}</div>` : ""}
     </div>
@@ -584,8 +597,11 @@ function mailRow(item, row, classification) {
 function renderMail() {
   const inTab = (item, key) => key === "all" ? item.state !== "dismissed" : item.state === key;
   const tabs = [["all", "全部"], ["pending", "待核对"], ["applied", "已入时间线"], ["dismissed", "已忽略"]];
-  document.querySelector("#mail-tabs").innerHTML = tabs.map(([key, label]) =>
-    tab(label, state.mail.filter(item => inTab(item, key)).length, mailFilter.tab === key, "mail-tab", key)).join("");
+  const mailTabs = document.querySelector("#mail-tabs");
+  if (mailTabs) {
+    mailTabs.innerHTML = tabs.map(([key, label]) =>
+      tab(label, state.mail.filter(item => inTab(item, key)).length, mailFilter.tab === key, "mail-tab", key)).join("");
+  }
   const attempts = new Map();
   for (const row of state.submissions) {
     if (!attempts.has(row.work_key)) attempts.set(row.work_key, []);
@@ -740,7 +756,7 @@ function worksView() {
         </div>
         <div class="work-controls">
           <label class="search">${icon("search")}<input id="work-search" type="search" aria-label="搜索稿件"
-            placeholder="搜索题名、期刊或稿号" value="${escape(workFilter.query)}"></label>
+            placeholder="${publicView ? "搜索题名或期刊" : "搜索题名、期刊或稿号"}" value="${escape(workFilter.query)}"></label>
           <select id="work-scope" aria-label="筛选稿件状态">${selectOptions(
             [["active", "在途"], ["review", "审稿中"], ["action", "待办"], ["closed", "已结束或归档"]],
             workFilter.scope, "全部稿件"
@@ -1336,7 +1352,7 @@ function journalRosterItem(row) {
   return `<div class="journal-roster-item">
     <div class="journal-roster-record">${button(label, "record", { id: row.id, style: "journal-roster-title" })}
       <span class="fine">${escape(state.statuses[row.status].label)}</span></div>
-    ${names ? `<div class="journal-author-list">${names}${hints.length ? `<span class="fine">${hints.join(" · ")}</span>` : ""}</div>` : '<span class="fine">作者名单待核实</span>'}
+    ${publicView ? "" : names ? `<div class="journal-author-list">${names}${hints.length ? `<span class="fine">${hints.join(" · ")}</span>` : ""}</div>` : '<span class="fine">作者名单待核实</span>'}
   </div>`;
 }
 
@@ -1350,7 +1366,7 @@ function journalRoster({ attempts, active }) {
   const history = rejected.filter(row => !lead.includes(row));
   const details = (label, rows) => rows.length ? `<details class="journal-roster-history"${journalFilter.author ? " open" : ""}>
     <summary>${label}（${rows.length}）</summary>${rows.map(journalRosterItem).join("")}</details>` : "";
-  return lead.map(journalRosterItem).join("") + details("拒稿作者名单", history)
+  return lead.map(journalRosterItem).join("") + details(publicView ? "拒稿记录" : "拒稿作者名单", history)
     + (journalFilter.author ? details("其他关联投稿", other.filter(row => !lead.includes(row))) : "");
 }
 
@@ -1369,9 +1385,9 @@ function journalsView() {
       <div class="table-filters">
         <label class="search">${icon("search")}<input id="journal-search" type="search" aria-label="搜索期刊指标"
           placeholder="搜索期刊、ISSN、分区或学科" value="${escape(journalFilter.query)}"></label>
-        <select id="journal-author" aria-label="按作者筛选投稿">${selectOptions(
+        ${publicView ? "" : `<select id="journal-author" aria-label="按作者筛选投稿">${selectOptions(
           journalAuthorOptions(), journalFilter.author, "全部作者"
-        )}</select>
+        )}</select>`}
         <select id="journal-activity" aria-label="筛选在投期刊">${selectOptions(
           [["active", "仅有在投"]], journalFilter.activity, "全部期刊"
         )}</select>
@@ -1379,7 +1395,7 @@ function journalsView() {
           ["jif-desc", "IF 从高到低"], ["jif-asc", "IF 从低到高"], ["title", "期刊名称"],
         ], journalFilter.sort)}</select>
       </div>
-      <div class="journal-roster-legend fine"><span>† 共一　* 通讯</span><span id="journal-author-results" role="status"></span></div>
+      ${publicView ? "" : '<div class="journal-roster-legend fine"><span>† 共一　* 通讯</span><span id="journal-author-results" role="status"></span></div>'}
       <div id="journal-results"></div>
     </section>`;
 }
@@ -1431,8 +1447,10 @@ function renderJournals() {
   const ascending = journalFilter.sort === "jif-asc";
   const impactSortAction = byImpact && !ascending ? "IF 从低到高" : "IF 从高到低";
   const matched = rows.flatMap(row => row.attempts);
-  document.querySelector("#journal-author-results").textContent = journalFilter.author
-    ? `${new Set(matched.map(row => row.work_key)).size} 篇关联稿件 · ${matched.length} 次投稿` : "";
+  if (!publicView) {
+    document.querySelector("#journal-author-results").textContent = journalFilter.author
+      ? `${new Set(matched.map(row => row.work_key)).size} 篇关联稿件 · ${matched.length} 次投稿` : "";
+  }
   document.querySelector("#journal-results").innerHTML = `
     ${page.length ? `<div class="table-scroll"><table class="journal-table">
       <colgroup><col style="width:24%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:15%"><col style="width:35%"></colgroup>
@@ -1441,7 +1459,7 @@ function renderJournals() {
         <button type="button" class="button journal-sort-heading" data-action="sort-journal-impact"
           aria-label="JIF ${escape(data.jcr_year)}，切换为${impactSortAction}" title="切换为${impactSortAction}">
           JIF ${escape(data.jcr_year)}${byImpact ? `<span aria-hidden="true"> ${ascending ? "↑" : "↓"}</span>` : ""}</button></th>
-      <th scope="col">JCR 分区</th><th scope="col">中科院大类</th><th scope="col">作者名单</th></tr></thead>
+      <th scope="col">JCR 分区</th><th scope="col">中科院大类</th><th scope="col">${publicView ? "关联投稿" : "作者名单"}</th></tr></thead>
       <tbody>${page.map(entry => {
         const { key, title, item, impact, active, unconfirmed } = entry;
         return `<tr>
@@ -1459,25 +1477,21 @@ function renderJournals() {
 
 function settings() {
   const online = state.online;
-  const github = online?.provider === "github";
   return `
     ${heading("设置与备份", "本机邮件来源、检查频率和台账备份。")}
     <div class="settings-grid">
       ${state.github_view ? `<section class="panel settings-card">
-        <h2>GitHub 查看版</h2>
-        <p>在其他设备打开网站后，输入解锁密钥。</p>
+        <h2>GitHub 公开版</h2>
+        <p>其他设备可以直接查看已同步的投稿状态、稿件时间线和邮件摘要。</p>
         <div class="button-row">
-          ${link("打开 GitHub 查看版", state.github_view.url, { glyph: "link" })}
-          ${button("查看 GitHub 解锁密钥", "github-view-key")}
+          ${link("打开 GitHub 公开版", state.github_view.url, { glyph: "link" })}
         </div>
       </section>` : ""}
       ${online ? `<section class="panel settings-card">
         <h2>在线同步</h2>
         <p>最近同步 ${escape(localMoment(online.synced_at))}（香港时间）</p>
-        <p class="fine">${github ? "GitHub 查看版。可通过 Windows 台账记录进展和检查邮件。"
-          : online.connected ? "Windows 已连接，可以保存修改和检查邮件。"
+        <p class="fine">${online.connected ? "Windows 已连接，可以保存修改和检查邮件。"
           : "可以查看最近同步的内容。Windows 连接后可继续保存修改和检查邮件。"}</p>
-        ${github ? button("锁定台账", "github-lock") : ""}
       </section>` : ""}
       <section class="panel settings-card">
         <h2>本地邮件来源</h2>
@@ -1503,10 +1517,9 @@ function render() {
   if (!state) return;
   const runtimeLabel = document.querySelector("#runtime-label");
   if (runtimeLabel) {
-    const github = state.online?.provider === "github";
-    runtimeLabel.textContent = github ? "GitHub · 查看版"
+    runtimeLabel.textContent = publicView ? "GitHub · 公开版"
       : state.online ? (state.online.connected ? "在线 · 本机已连接" : "在线 · 最近同步") : "本机运行";
-    runtimeLabel.parentElement.classList.toggle("is-offline", Boolean(state.online && !state.online.connected && !github));
+    runtimeLabel.parentElement.classList.toggle("is-offline", Boolean(state.online && !state.online.connected && !publicView));
     runtimeLabel.parentElement.title = state.online ? `最近同步 ${localMoment(state.online.synced_at)}（香港时间）` : "";
   }
   const focus = document.activeElement;
@@ -1688,15 +1701,15 @@ async function showRecord(id) {
         ${button("编辑资料", "edit", { id: row.id, glyph: "edit" })}
         ${button("整篇稿件时间线", "work-timeline", { value: row.work_key, glyph: "clock" })}
         ${link("下载独立档案", `/api/submissions/${row.id}/archive.md`, { local: true, glyph: "download" })}
-        ${recordPortal(row)}
+        ${publicView ? "" : recordPortal(row)}
       </div>
       <section class="detail-section"><h3>投稿信息</h3>
         <dl class="facts">
-          ${fact("作者身份", `${state.authorship_author || "Zhi Chen"} · ${row.authorship?.label || "待核实"}`)}
+          ${fact("作者身份", publicView ? row.authorship?.label : `${state.authorship_author || "Zhi Chen"} · ${row.authorship?.label || "待核实"}`)}
           ${fact("投稿日期", row.submitted_on)}
           ${fact("平台状态日期", provenance)}
           ${fact("状态原文", row.status_label)}
-          ${fact("投稿人", row.owner)}
+          ${publicView ? "" : fact("投稿人", row.owner)}
           ${fact("文章类型", row.article_type)}
           ${fact("截止日期", row.deadline)}
           ${row.corroborated_on && !row.status_on ? fact("来信佐证日期", row.corroborated_on) : ""}
@@ -1707,19 +1720,18 @@ async function showRecord(id) {
           <p class="fine">${escape(row.author_roster.source)}</p>
           ${row.author_roster.note ? `<p class="fine">${escape(row.author_roster.note)}</p>` : ""}
         </div>` : ""}
-        <div class="button-row detail-actions">
+        ${publicView ? "" : `<div class="button-row detail-actions">
           ${button("编辑作者身份", "edit-authorship", { id: row.id, style: "small" })}
           ${row.authorship_document
             ? (state.online ? '<span class="fine">署名件已在本机归档</span>' :
               link(row.authorship_document.label, `/api/submissions/${row.id}/authorship-document`,
                 { local: true, glyph: "download", style: "small" }))
             : '<span class="fine">署名件待归档</span>'}
-        </div>
+        </div>`}
         ${row.notes ? `<p class="note-text" style="margin-top:10px">${escape(row.notes)}</p>` : ""}
       </section>
       ${publicationDetails(row)}
-      ${authorAccountDetails(row)}
-      ${recordChecks(row.id)}
+      ${publicView ? "" : authorAccountDetails(row) + recordChecks(row.id)}
       ${related.length ? `<section class="detail-section"><h3>同稿其他投稿</h3>
         <div class="related-list">${related.map(other => `<div class="button-row">
           <button type="button" class="text-button" data-action="record" data-id="${other.id}">${escape(other.journal || state.platforms[other.platform].name)}</button>
@@ -2095,6 +2107,22 @@ function showMail(id) {
   const linked = item.submission_id ? getRecord(item.submission_id) : null;
   const pending = item.state === "pending";
   const type = mailType(item);
+  if (publicView) {
+    showModal("投稿来信摘要", `<h3>${escape(item.event_label)}</h3>
+      <p>${escape(item.title)}</p>
+      <dl class="facts">
+        ${fact("来信日期", localMoment(item.sent_at))}
+        ${item.journal ? fact("期刊", item.journal) : ""}
+        ${type ? fact("类别", mailTypes[type][0]) : ""}
+        ${item.deadline ? fact("截止日期", item.deadline) : ""}
+      </dl>
+      ${item.suggested_status ? pill(item.suggested_status) : ""}
+      <footer class="dialog-footer">
+        ${linked ? button("查看投稿", "view-from-mail", { id: linked.id, style: "primary" })
+          : button("查看稿件时间线", "work-from-mail", { value: item.work_key, style: "primary" })}
+      </footer>`);
+    return;
+  }
   const issue = state.mail_audit?.latest?.issues?.find(issue => issue.id === item.id);
   showModal("核对投稿邮件", `
     <form id="mail-form" class="fields">
@@ -2227,11 +2255,6 @@ document.addEventListener("click", async event => {
   if (!target || !state) return;
   const { action, id, value } = target.dataset;
   switch (action) {
-    case "github-lock": window.githubLedger?.lock(); break;
-    case "github-download": await window.githubLedger.download(value).catch(error => notify(error.message, true)); break;
-    case "github-view-key":
-      await api("/api/github/view-key", {}).catch(error => notify(error.message, true));
-      break;
     case "scan": await scanNow(); break;
     case "new": showRecordForm(); break;
     case "show-mail": navigate("mail"); break;

@@ -6,31 +6,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="ledger-ui-version" content="4a93b696eb354377">
-  <meta name="description" content="查看加密的投稿记录、稿件时间线与邮件摘要。">
+  <meta name="ledger-ui-version" content="7aefda6c8efcc2fd">
+  <meta name="description" content="公开查看投稿状态、稿件时间线与邮件摘要。">
   <title>稿件台账 · SCI 投稿管理</title>
-  <link rel="stylesheet" href="./styles.css">
-  <link rel="stylesheet" href="./viewer.css">
-  <script src="./viewer.js" defer></script>
-  <script src="./app.js" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=7aefda6c8efcc2fd">
+  <script src="./viewer.js?v=7aefda6c8efcc2fd" defer></script>
+  <script src="./app.js?v=7aefda6c8efcc2fd" defer></script>
 </head>
-<body class="github-locked">
-<main id="github-unlock" aria-labelledby="unlock-heading">
-  <form id="github-unlock-form" class="panel">
-    <div class="unlock-mark" aria-hidden="true"><i></i><i></i><i></i></div>
-    <h1 id="unlock-heading">稿件台账</h1>
-    <p class="unlock-intro">在此设备查看已同步的投稿状态、稿件时间线和邮件摘要。</p>
-    <label for="github-key">解锁密钥</label>
-    <div class="unlock-field">
-      <input type="password" id="github-key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-      <button type="button" class="button small" id="show-github-key" aria-controls="github-key" aria-pressed="false">显示</button>
-    </div>
-    <button class="button primary" id="github-unlock-button" type="submit">解锁台账</button>
-    <p id="github-unlock-status" role="status"></p>
-    <p class="unlock-help">在 Windows 本机台账的「设置与备份」中查看 GitHub 解锁密钥。</p>
-  </form>
-</main>
-
+<body>
   <aside id="rail" class="rail" aria-label="主导航"></aside>
   <div class="shell">
     <header class="topbar">
