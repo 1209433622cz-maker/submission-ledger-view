@@ -304,7 +304,7 @@ table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .submissions-table { min-width: 830px; }
 .authorship-tag { font-size: .82rem; font-weight: 650; color: var(--ink); }
 .authorship-tag.is-pending { color: var(--subtle); font-weight: 500; }
-.journal-table { min-width: 960px; }
+.journal-table { min-width: 1040px; }
 .journal-table th:nth-child(2), .journal-table th:nth-child(3) { white-space: nowrap; }
 .journal-roster-legend {
   display: flex;
@@ -342,6 +342,41 @@ table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 }
 .journal-roster-title.button:hover { text-decoration: underline; }
 .journal-author-list { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; }
+.journal-active-cell { vertical-align: top; }
+.journal-active-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.journal-active-date {
+  padding: 2px 7px;
+  font-size: .7rem;
+  font-variant-numeric: tabular-nums;
+}
+.journal-timeline-cell { vertical-align: top; }
+.journal-timeline {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.journal-timeline li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 96px;
+  font-size: .72rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.journal-timeline b {
+  font-variant-numeric: tabular-nums;
+  font-size: .76rem;
+  color: var(--ink);
+}
 .journal-author-name {
   min-height: 24px;
   padding: 1px 4px;
