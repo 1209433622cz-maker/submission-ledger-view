@@ -188,6 +188,29 @@ function impactFactor(journal) {
   return Number.isFinite(number) && number >= 0 ? number : -1;
 }
 
+function isticQuartiles(item) {
+  const istic = item?.istic;
+  if (!istic) return [];
+  if (Array.isArray(istic.quartiles) && istic.quartiles.length) return istic.quartiles;
+  return [...new Set((istic.categories || []).map(category => category.quartile).filter(Boolean))]
+    .sort((a, b) => String(a).localeCompare(String(b)));
+}
+
+function isticSummary(item) {
+  const istic = item?.istic;
+  if (!istic) return "待核实";
+  const quartiles = isticQuartiles(item);
+  return quartiles.length ? quartiles.join(" / ") : (istic.note || "未收录");
+}
+
+function isticDetailText(item) {
+  const istic = item?.istic;
+  if (!istic) return "";
+  const categories = istic.categories || [];
+  if (!categories.length) return istic.note || "2025 中信所分区表未收录";
+  return categories.map(category => `${category.category}：${category.quartile}`).join("；");
+}
+
 function journalSummary(journal) {
   const item = journalData(journal);
   if (!item?.jif) {
@@ -337,9 +360,10 @@ function overview() {
   const platforms = new Set(state.submissions.map(row => row.platform)).size;
   const portalVerified = state.portal_audit?.count ?? state.submissions.filter(row => verifiedThisRound(row.id)).length;
   const portalScope = state.portal_audit?.scope_count ?? state.submissions.length;
-  const stages = [["editorial", "indigo"], ["review", "blue"], ["author", "amber"]].map(([id, tone]) =>
-    [state.status_groups[id].label, tone, active.filter(row => state.statuses[row.status].group === id).length]);
-  stages.push(["其他阶段", "neutral", active.filter(row => !state.statuses[row.status].group).length]);
+  const stages = Object.entries(state.status_groups).map(([id, group]) =>
+    [group.label, group.tone || "neutral", state.submissions.filter(row => state.statuses[row.status].group === id).length]);
+  const ungrouped = state.submissions.filter(row => !state.statuses[row.status].group).length;
+  if (ungrouped) stages.push(["未分组", "neutral", ungrouped]);
   const recent = publicView ? state.mail[0]
     : pending.find(item => item.kind === "action" || item.kind === "decision") || pending[0];
   const checked = state.scan?.checked_at;
@@ -356,7 +380,7 @@ function overview() {
     </div>
     <div class="insights">
       <section class="panel insight" aria-labelledby="stage-heading">
-        <div class="insight-header"><h2 id="stage-heading">在途阶段分布</h2><span class="fine">${active.length} 条投稿</span></div>
+        <div class="insight-header"><h2 id="stage-heading">阶段分布</h2><span class="fine">${state.submissions.length} 条投稿 · 在途 ${active.length} 条</span></div>
         <div class="stage-bar" role="img" aria-label="${stages.map(([name, , count]) => `${name} ${count}`).join("，")}">
           ${stages.filter(([, , count]) => count).map(([name, tone, count]) =>
             `<span class="stage-segment tone-${tone}" style="--count:${count}" title="${name} ${count}"></span>`).join("")}
@@ -805,7 +829,7 @@ function workChartView() {
   </div>
   <div class="work-chart-legend fine">
     <span class="work-chart-count" id="work-chart-count" aria-live="polite"></span>
-    ${[["editorial", "投稿与编辑"], ["review", "审稿"], ["author", "作者处理"], ["success", "接收 / 发表"],
+    ${[["editorial", "投稿与编辑处理"], ["review", "审稿中"], ["author", "作者处理"], ["success", "已完成（接收/发表）"],
       ["rejected", "拒稿"], ["transfer", "转投"]].map(([category, label]) =>
         `<span class="chart-category-${category}"><i aria-hidden="true"></i>${label}</span>`).join("")}
     <span><i class="chart-legend-observed" aria-hidden="true"></i> 仅知核验日</span>
@@ -865,12 +889,11 @@ function chartDate(day) { return new Date(day * chartDayMs).toISOString().slice(
 
 function workChartCategory(status) {
   const group = state.statuses[status]?.group;
-  if (group) return group;
-  if (["revision_submitted", "decision_pending"].includes(status)) return "editorial";
-  if (status === "revision") return "author";
-  if (status === "accepted" || status === "published") return "success";
+  if (status === "accepted" || status === "published" || status === "completed") return "success";
   if (status === "transfer_pending" || status === "transferred") return "transfer";
-  return status === "rejected" ? "rejected" : "neutral";
+  if (status === "rejected") return "rejected";
+  if (group === "editorial" || group === "review" || group === "author") return group;
+  return "neutral";
 }
 
 function workPhaseKey(status) {
@@ -1370,17 +1393,39 @@ function journalRoster({ attempts, active }) {
     + (journalFilter.author ? details("其他关联投稿", other.filter(row => !lead.includes(row))) : "");
 }
 
+function journalTimelineRows(item) {
+  const timeline = item?.timeline;
+  if (!timeline || timeline.published === false) return [];
+  return [
+    ["首次决定", timeline.first_decision],
+    ["外审后决定", timeline.decision_after_review],
+    ["接收", timeline.acceptance],
+    ["见刊", timeline.publication],
+  ].filter(([, value]) => value != null);
+}
+
+function journalTimeline(item, activeCount) {
+  const timeline = item?.timeline;
+  if (!timeline) return `<span class="fine">${activeCount ? "待核实" : "—"}</span>`;
+  if (timeline.published === false) return `<span class="fine" title="${escape(timeline.note || "")}">官方未公布</span>`;
+  const rows = journalTimelineRows(item);
+  if (!rows.length) return '<span class="fine">官方未公布</span>';
+  return `<ul class="journal-timeline">${rows.map(([label, value]) =>
+    `<li><span>${label}</span><b>${value} 天</b></li>`).join("")}</ul>`;
+}
+
 function journalsView() {
   const data = state.journal_metrics;
   const known = journalRows();
   const measured = known.filter(entry => entry.impact >= 0).length;
+  const timed = known.filter(entry => entry.item?.timeline?.published).length;
   const active = known.filter(entry => entry.active.length).length;
   return `
-    ${heading("期刊指标", `${measured} / ${known.length} 本已记录指标 · ${active} 本有在投${known.length && state.submissions.some(row => !row.journal) ? " · 有投稿的期刊待确认" : ""}`)}
+    ${heading("期刊指标", `${measured} / ${known.length} 本已记录指标 · ${timed} 本已核投稿时效 · ${active} 本有在投${known.length && state.submissions.some(row => !row.journal) ? " · 有投稿的期刊待确认" : ""}`)}
     <section class="panel table-panel" aria-label="期刊指标列表">
       <div class="panel-title"><div>
-        <h2>影响因子与分区</h2>
-        ${data?.jcr_year ? `<p class="fine">${data.jcr_year} 年 JIF（${data.jcr_release} 年发布） · JCR 学科分区 · 中科院 ${data.cas_year} 升级版</p>` : ""}
+        <h2>影响因子、分区与投稿时效</h2>
+        ${data?.jcr_year ? `<p class="fine">${data.jcr_year} 年 JIF（${data.jcr_release} 年发布） · JCR 学科分区 · 中科院 ${data.cas_year} 升级版 · 中信所 ${data.istic_year || 2025} 分区（自科版） · 最右栏为投稿时效</p>` : ""}
       </div></div>
       <div class="table-filters">
         <label class="search">${icon("search")}<input id="journal-search" type="search" aria-label="搜索期刊指标"
@@ -1431,6 +1476,9 @@ function renderJournals() {
     .filter(({ title, item }) => mayMatch([
       title, item?.issn, item?.eissn, item?.cas?.major,
       item?.cas?.division ? `${item.cas.division}区` : "",
+      item?.istic?.note || "",
+      ...isticQuartiles(item),
+      ...(item?.istic?.categories?.flatMap(category => [category.category, category.quartile]) || []),
       ...(item?.jcr_categories?.flatMap(category => [category.category, category.quartile]) || []),
     ], journalFilter.query))
     .sort((a, b) => {
@@ -1453,24 +1501,31 @@ function renderJournals() {
   }
   document.querySelector("#journal-results").innerHTML = `
     ${page.length ? `<div class="table-scroll"><table class="journal-table">
-      <colgroup><col style="width:24%"><col style="width:8%"><col style="width:9%"><col style="width:9%"><col style="width:15%"><col style="width:35%"></colgroup>
+      <colgroup><col style="width:19%"><col style="width:9%"><col style="width:7%"><col style="width:6%"><col style="width:13%"><col style="width:8%"><col style="width:24%"><col style="width:14%"></colgroup>
       <thead><tr><th scope="col"${journalFilter.sort === "title" ? ' aria-sort="ascending"' : ""}>期刊</th>
       <th scope="col">在投</th><th scope="col"${byImpact ? ` aria-sort="${ascending ? "ascending" : "descending"}"` : ""}>
         <button type="button" class="button journal-sort-heading" data-action="sort-journal-impact"
           aria-label="JIF ${escape(data.jcr_year)}，切换为${impactSortAction}" title="切换为${impactSortAction}">
           JIF ${escape(data.jcr_year)}${byImpact ? `<span aria-hidden="true"> ${ascending ? "↑" : "↓"}</span>` : ""}</button></th>
-      <th scope="col">JCR 分区</th><th scope="col">中科院大类</th><th scope="col">${publicView ? "关联投稿" : "作者名单"}</th></tr></thead>
+      <th scope="col">JCR 分区</th><th scope="col">中科院大类</th><th scope="col">中信所分区</th><th scope="col">${publicView ? "关联投稿" : "作者名单"}</th>
+      <th scope="col">期刊指标<span class="fine"> 中位天数</span></th></tr></thead>
       <tbody>${page.map(entry => {
         const { key, title, item, impact, active, unconfirmed } = entry;
         return `<tr>
         <td>${impact >= 0 || item?.note ? button(title, "journal-detail", { value: key, style: "indicator-link journal-name" }) : escape(title)}
           ${item?.issn ? `<span class="secondary-line mono">${escape(item.issn)}</span>` : ""}</td>
-        <td>${active.length ? button(`在投 ${active.length}`, "journal-active", { value: key, style: "portal-submission-tag tone-indigo" })
+        <td class="journal-active-cell">${active.length ? `<div class="journal-active-stack">
+            ${button(`在投 ${active.length}`, "journal-active", { value: key, style: "portal-submission-tag tone-indigo" })}
+            ${[...new Set(active.map(row => (row.submitted_on || "").slice(0, 10)).filter(Boolean))]
+              .map(date => `<span class="portal-submission-tag tone-indigo journal-active-date" title="投稿时间">${escape(date)}</span>`).join("")}
+          </div>`
           : unconfirmed ? '<span class="portal-submission-tag tone-neutral">状态待核对</span>' : '<span class="fine" title="无在投">—</span>'}</td>
         <td class="mono"><strong>${escape(impact < 0 ? (item?.note ? "未查到" : "待核实") : item.jif)}</strong></td>
         <td>${escape(item?.jcr_quartiles?.join(" / ") || (item?.note ? "未查到" : "待核实"))}</td>
         <td>${escape(item?.cas?.division ? `${item.cas.major} ${item.cas.division} 区${item.cas.top ? " · Top" : ""}` : (item?.note ? "未查到" : "待核实"))}</td>
+        <td title="${escape(isticDetailText(item))}">${escape(isticSummary(item))}</td>
         <td class="journal-roster-cell">${journalRoster(entry)}</td>
+        <td class="journal-timeline-cell">${journalTimeline(item, active.length)}</td>
       </tr>`; }).join("")}</tbody></table></div>` : '<div class="empty">当前筛选下没有期刊。</div>'}
     ${pager(rows.length, journalFilter.page, pageSize, "journal-page", "本")}`;
 }
@@ -1557,6 +1612,22 @@ function fact(label, value) {
   return `<div><dt>${label}</dt><dd>${escape(value || "—")}</dd></div>`;
 }
 
+function timelineSection(item) {
+  const timeline = item.timeline;
+  if (!timeline) return "";
+  if (timeline.published === false) {
+    return `<section class="detail-section"><h3>投稿时效</h3>
+      <p class="fine">${escape(timeline.note || "出版商未公开决策时效")}</p></section>`;
+  }
+  const rows = journalTimelineRows(item);
+  const links = [timeline.source ? link("期刊时效页面", timeline.source, { glyph: "link", style: "small" }) : ""].join("");
+  return `<section class="detail-section"><h3>投稿时效（${escape(String(timeline.year || ""))} 年中位天数）</h3>
+    <dl class="facts">${rows.map(([label, value]) => fact(label, `${value} 天`)).join("")}</dl>
+    <p class="fine">${escape(timeline.publisher || "")} 官网公布值，仅保留与投稿时间线相关的指标。</p>
+    ${links ? `<div class="button-row">${links}</div>` : ""}
+  </section>`;
+}
+
 function showJournal(key) {
   const data = state.journal_metrics;
   const item = data?.journals?.[key];
@@ -1580,6 +1651,11 @@ function showJournal(key) {
   const casRows = (major?.minor || []).map(category => `<li>
     <span>${escape(category.category)}</span>
     <span>${escape(category.division ? `${category.division} 区${category.rank ? " · " + category.rank : ""}` : "")}</span></li>`).join("");
+  const istic = item.istic;
+  const isticRows = (istic?.categories || []).map(category => `<li>
+    <span>${escape(category.category)}</span>
+    <span class="mono">${escape(category.quartile)}</span></li>`).join("");
+  const isticQuartileText = isticQuartiles(item).join(" / ");
   showModal("期刊指标", `${title}
     <section class="detail-section"><h3>JCR ${escape(data.jcr_year)}</h3>
       <dl class="facts">
@@ -1588,10 +1664,16 @@ function showJournal(key) {
       </dl>
       ${jcrRows ? `<ul class="indicator-categories">${jcrRows}</ul><p class="fine">学科分区和排名为 6 月版。</p>` : ""}
     </section>
+    ${timelineSection(item)}
     <section class="detail-section"><h3>中科院 ${escape(data.cas_year)} 升级版</h3>
       ${major?.division ? `<p>${escape(`${major.major} ${major.division} 区${major.rank ? " · " + major.rank : ""}${major.top ? " · Top" : ""}`)}</p>`
         : '<p class="fine">大类分区待核实。</p>'}
       ${casRows ? `<ul class="indicator-categories">${casRows}</ul>` : ""}
+    </section>
+    <section class="detail-section"><h3>中信所 ${escape(data.istic_year || 2025)} 分区（自科版）</h3>
+      ${isticQuartileText ? `<p>${escape(isticQuartileText)}</p>` : `<p class="fine">${escape(istic?.note || "2025 中信所分区表未收录")}</p>`}
+      ${isticRows ? `<ul class="indicator-categories">${isticRows}</ul>` : ""}
+      <p class="fine">按《${escape(data.istic_table || "2025期刊引证报告自科版数据表-中信所期刊分区表")}》学科分类列示；同一期刊不同学科分类的分区可能不同。</p>
     </section>
     <div class="button-row">
       ${link("JCR 公开报告", report, { glyph: "link", style: "small" })}
@@ -1921,9 +2003,12 @@ function showPortalLoginMethod(site) {
     shared_ejms_sign_in: "已用同一 EJMS 账号进入作者档案",
     shared_elsevier_sign_in: "已用同一 Elsevier 账号进入作者清单",
     shared_frontiers_sign_in: "已用同一 Frontiers 账号进入逐稿 Review Forum",
+    shared_springer_sign_in: "已用同一 Springer Nature 账号进入稿件详情",
+    shared_wiley_sign_in: "已用同一 Wiley 账号进入 Wiley 投稿平台",
     edge_password_login: "已用 Edge 保存的密码实登",
     edge_two_step_and_unique_export_match: "邮箱和密码已实登，唯一匹配的导出项已保存",
     orcid_sign_in: "已通过 ORCID 实登作者入口",
+    author_record_identity: "账号取自作者入口记录（站点当前未响应）",
   }[credential.evidence] || "Edge 登录已核验，唯一匹配的导出项已保存");
   const hostname = credential?.signin_host || new URL(route.entry_url).hostname;
   showModal("登录方式", `
@@ -1983,7 +2068,7 @@ function showPortalLoginMethod(site) {
 function updatePortalLoginForm(form) {
   const method = form.elements.method.value;
   form.querySelector("[data-portal-account]").hidden = method === "orcid";
-  form.querySelector("[data-portal-orcid]").hidden = method === "account" || method === "publisher";
+  form.querySelector("[data-portal-orcid]").hidden = method === "account";
   form.querySelector('[data-action="copy-portal-account"]').disabled = !form.elements.account_identifier.value.trim();
 }
 
