@@ -14,11 +14,6 @@ const iconCodes = {
   download: "\uE896", close: "\uE711", menu: "\uE700", link: "\uE71B", edit: "\uE70F",
 };
 const views = { overview: "投稿总览", works: "稿件时间线", journals: "期刊指标", mail: "邮件动态", platforms: "投稿平台", settings: "设置与备份" };
-if (publicView) {
-  views.mail = "邮件摘要";
-  delete views.platforms;
-  delete views.settings;
-}
 const viewIcons = { overview: "home", works: "document", journals: "tasks", mail: "mail", platforms: "globe", settings: "settings" };
 const sources = { screenshot: "截图", dashboard: "出版社页面", mail: "本地邮件", publication: "发表记录",
   manual: "手动记录", local_manuscript: "本机稿件", local_thread: "本机 Codex 聊天" };
@@ -43,12 +38,15 @@ let toastTimer;
 let portalRows = [];
 let scanInProgress = false;
 let loadVersion = 0;
+let connectionStatus = "online";
+let connectionDetail = "";
+let reconnectTimer;
 let activeWorkChart;
 let workFullscreen = false;
 let workNativeFullscreen = false;
 const actionsRequiringWindows = new Set([
   "scan", "new", "new-from-mail", "edit", "edit-authorship", "progress", "portal-import", "custom-platform",
-  "ignore-mail", "restore-mail", "orcid",
+  "ignore-mail", "restore-mail", "orcid", "portal-login-method", "portal-login-queue",
 ]);
 
 function escape(value = "") {
@@ -260,17 +258,60 @@ function groupWorks() {
     || b.latest.id - a.latest.id);
 }
 
-async function api(path, data) {
+function connectionError(message, cause) {
+  const error = new Error(message);
+  error.connectionIssue = true;
+  error.cause = cause;
+  return error;
+}
+
+async function fetchWithTimeout(url, options = {}, timeout = 20_000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error?.name === "AbortError") throw connectionError("本机台账响应超时。", error);
+    if (error instanceof TypeError) throw connectionError("无法连接本机台账服务。", error);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function api(path, data, { timeout } = {}) {
   if (window.githubLedger) return await window.githubLedger.api(path, data);
   const options = data === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
   };
-  let response = await fetch(path, options);
+  const requestTimeout = timeout ?? (data === undefined ? 20_000 : 90_000);
+  let response;
+  try {
+    response = await fetchWithTimeout(path, options, requestTimeout);
+  } catch (error) {
+    if (error?.connectionIssue && !publicView) {
+      connectionStatus = "offline";
+      connectionDetail = error.message || "无法连接本机台账服务。";
+      renderRuntimeStatus();
+      scheduleReconnect();
+    }
+    throw error;
+  }
   let result = await response.json().catch(() => ({ error: "请重新登录并刷新台账。" }));
   const until = Date.now() + 300_000;
   while (response.status === 202 && result.job_id && Date.now() < until) {
     await new Promise(resolve => setTimeout(resolve, 1800));
-    response = await fetch(`/api/jobs/${encodeURIComponent(result.job_id)}`);
+    try {
+      response = await fetchWithTimeout(`/api/jobs/${encodeURIComponent(result.job_id)}`, {}, 20_000);
+    } catch (error) {
+      if (error?.connectionIssue && !publicView) {
+        connectionStatus = "offline";
+        connectionDetail = error.message || "无法连接本机台账服务。";
+        renderRuntimeStatus();
+        scheduleReconnect();
+      }
+      throw error;
+    }
     result = await response.json().catch(() => ({ error: "请重新登录并刷新台账。" }));
   }
   if (response.status === 202) throw new Error("本机操作未及时返回。可以刷新台账核对结果。");
@@ -278,10 +319,36 @@ async function api(path, data) {
   return result;
 }
 
-async function load() {
+function scheduleReconnect() {
+  if (publicView || reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    load({ background: true }).catch(error => {
+      if (!state) showLoadError(error);
+    });
+  }, 4000);
+}
+
+async function load({ background = false } = {}) {
   const version = ++loadVersion;
-  const next = await api("/api/state");
+  let next;
+  try {
+    next = await api("/api/state");
+  } catch (error) {
+    if (version !== loadVersion) return;
+    const wasOnline = connectionStatus === "online";
+    connectionStatus = error?.connectionIssue ? "offline" : "error";
+    connectionDetail = error?.message || "无法读取投稿台账。";
+    renderRuntimeStatus();
+    scheduleReconnect();
+    if (background && state && wasOnline) notify("本机台账连接中断，正在自动重连。", true);
+    if (!background) throw error;
+    return;
+  }
   if (version !== loadVersion) return;
+  const recovered = connectionStatus !== "online";
+  connectionStatus = "online";
+  connectionDetail = "";
   if (uiVersion && next.ui_version && next.ui_version !== uiVersion && !modal.open && !drawer.open && !scanInProgress &&
       !document.activeElement?.matches("input, select, textarea")) {
     window.location.reload();
@@ -289,6 +356,45 @@ async function load() {
   }
   state = next;
   render();
+  if (recovered && !publicView) notify("已恢复与本机台账服务的连接。");
+}
+
+function renderRuntimeStatus() {
+  const runtimeLabel = document.querySelector("#runtime-label");
+  if (!runtimeLabel) return;
+  const pill = runtimeLabel.parentElement;
+  let text = "本机运行";
+  let offline = false;
+  let title = "";
+  if (publicView) {
+    text = "GitHub · 在线版";
+  } else if (connectionStatus === "offline") {
+    text = "本机服务离线 · 正在重连";
+    offline = true;
+    title = connectionDetail;
+  } else if (connectionStatus === "error") {
+    text = "台账读取异常 · 正在重试";
+    offline = true;
+    title = connectionDetail;
+  } else if (state?.online) {
+    text = state.online.connected ? "在线 · 本机已连接" : "在线 · 最近同步";
+    offline = !state.online.connected;
+    title = `最近同步 ${localMoment(state.online.synced_at)}（香港时间）`;
+  }
+  runtimeLabel.textContent = text;
+  pill.classList.toggle("is-offline", offline);
+  pill.title = title;
+}
+
+function showLoadError(error) {
+  const message = error?.message || "无法读取投稿台账。";
+  const hint = error?.connectionIssue
+    ? "正在自动重连；若持续无法打开，请双击 F:\\Vote_Monitor\\Open-Submission-Ledger.cmd 修复并启动本地服务。"
+    : "可以稍后重试；若持续出现，请查看 F:\\Vote_Monitor\\data\\watchdog.log 和 server.log。";
+  main.innerHTML = `<div class="panel empty"><p>${escape(message)}</p>
+    <p class="fine">${escape(hint)}</p>
+    <button type="button" class="button" id="reload">立即重试</button></div>`;
+  document.querySelector("#reload")?.addEventListener("click", () => window.location.reload());
 }
 
 function navigate(target) {
@@ -324,7 +430,7 @@ function renderRail() {
           ${key === "mail" && count ? `<span class="nav-count" aria-label="${count} 封待核对邮件">${count}</span>` : ""}
         </a>`).join("")}
     </nav>
-    ${publicView ? "" : `<div class="rail-footer">
+    ${`<div class="rail-footer">
       <a href="${external(state.orcid.url)}" target="_blank" rel="noopener noreferrer">
         <span class="orcid-icon" aria-hidden="true">iD</span>
         <span><strong>ORCID</strong><small>${escape(state.orcid.id)}</small></span>
@@ -364,8 +470,7 @@ function overview() {
     [group.label, group.tone || "neutral", state.submissions.filter(row => state.statuses[row.status].group === id).length]);
   const ungrouped = state.submissions.filter(row => !state.statuses[row.status].group).length;
   if (ungrouped) stages.push(["未分组", "neutral", ungrouped]);
-  const recent = publicView ? state.mail[0]
-    : pending.find(item => item.kind === "action" || item.kind === "decision") || pending[0];
+  const recent = pending.find(item => item.kind === "action" || item.kind === "decision") || pending[0];
   const checked = state.scan?.checked_at;
   return `
     ${heading("投稿总览", `${journals} 本期刊 · ${platforms} 个投稿平台`,
@@ -375,8 +480,7 @@ function overview() {
       ${metric("全部投稿", state.submissions.length, `${new Set(state.submissions.map(row => row.work_key)).size} 组稿件`, "document", "indigo", "filter", "all")}
       ${metric("在途投稿", active.length, "初筛、编辑及审稿中", "clock", "blue", "filter", "active")}
       ${metric("作者待办", actionable.length, "返修、补件与自设待办", "tasks", "amber", "filter", "action")}
-      ${publicView ? metric("邮件摘要", state.mail.length, "已关联稿件的来信", "mail", "violet", "show-mail")
-        : metric("待核对邮件", pending.length, state.scan?.stores ? `来自 ${state.scan.stores} 份本地缓存` : "来自 MailMaster 本地缓存", "mail", "violet", "show-mail")}
+      ${metric("待核对邮件", pending.length, state.scan?.stores ? `来自 ${state.scan.stores} 份本地缓存` : "来自 MailMaster 本地缓存", "mail", "violet", "show-mail")}
     </div>
     <div class="insights">
       <section class="panel insight" aria-labelledby="stage-heading">
@@ -395,18 +499,17 @@ function overview() {
         <div class="latest-mail">
           ${recent ? `<button class="text-button latest-subject" data-action="mail-detail" data-id="${recent.id}" title="${escape(recent.subject)}">${escape(recent.subject)}</button>
               <span class="fine">${escape(localDay(recent.sent_at))} · ${recent.kind === "decision" ? "编辑决定" : recent.kind === "action" ? "需核对操作" : "投稿通知"}</span>`
-            : `<p class="fine">${publicView ? "暂无投稿来信摘要。" : checked ? "当前没有待核对的投稿邮件。" : "可从本机缓存查找投稿通知和编辑决定。"}</p>`}
+            : `<p class="fine">${checked ? "当前没有待核对的投稿邮件。" : "可从本机缓存查找投稿通知和编辑决定。"}</p>`}
         </div>
       </section>
     </div>
     <section class="panel table-panel" aria-labelledby="records-heading">
       <div class="panel-title"><div><h2 id="records-heading">投稿记录</h2>
-        <p class="fine">${publicView ? `更新于 ${escape(localMoment(state.online.synced_at))}（香港时间）`
-          : `本轮官网已核对 ${portalVerified} / ${portalScope}`}</p></div>
+        <p class="fine">本轮官网已核对 ${portalVerified} / ${portalScope}</p></div>
         ${link("导出 CSV", "/api/export.csv", { local: true, glyph: "download", style: "small" })}
       </div>
       <div class="table-filters">
-        <label class="search">${icon("search")}<input id="submission-search" type="search" aria-label="搜索投稿" placeholder="${publicView ? "搜索题名或期刊" : "搜索题名、期刊或稿号"}" value="${escape(tableFilter.query)}"></label>
+        <label class="search">${icon("search")}<input id="submission-search" type="search" aria-label="搜索投稿" placeholder="搜索题名、期刊或稿号" value="${escape(tableFilter.query)}"></label>
         <select id="platform-filter" aria-label="筛选投稿平台">${selectOptions(platformEntries(), tableFilter.platform, "全部平台")}</select>
         <select id="status-filter" aria-label="筛选主阶段或子状态">${statusFilterOptions()}</select>
         <select id="sort-filter" aria-label="排序">${selectOptions([["recent", "最新记录"], ["submitted", "投稿日期"], ["title", "题名排序"], ["jif", "IF 从高到低"]], tableFilter.sort)}</select>
@@ -445,7 +548,7 @@ function submissionRow(row) {
     <td class="authorship-column"><span class="authorship-tag ${row.authorship?.roles.length ? "" : "is-pending"}">${escape(row.authorship?.label || "待核实")}</span></td>
     <td class="journal-column">${escape(row.journal || "期刊待补充")}<span class="secondary-line">${escape(state.platforms[row.platform].name)}</span>
       ${journalSummary(row.journal)}</td>
-    <td class="status-column">${recordStatus(row)}${publicView ? "" : `<span class="secondary-line">${checkSummary(row.id)}</span>`}</td>
+    <td class="status-column">${recordStatus(row)}<span class="secondary-line">${checkSummary(row.id)}</span></td>
     <td class="date-cell submitted-column">${escape(row.submitted_on || "—")}</td>
     <td class="updated-column"><span class="${stageDate ? "date-cell" : "fine"}" title="${escape(row.status_relative || sources[row.status_source])}">${escape(dateText)}</span></td>
   </tr>`;
@@ -462,7 +565,7 @@ function renderTable() {
   };
   const tabs = [["all", "全部", all], ["active", "在途", active], ["closed", "已结束或归档", closed],
     ["action", "待办", action]];
-  if (!publicView) tabs.push(["unverified", "本轮官网待核对", unverified]);
+  tabs.push(["unverified", "本轮官网待核对", unverified]);
   document.querySelector("#record-tabs").innerHTML = tabs.map(([key, label, rows]) =>
     tab(label, rows.length, tableFilter.tab === key, "filter", key)).join("");
   const selected = tabs.find(([key]) => key === tableFilter.tab)[2];
@@ -496,9 +599,9 @@ function mailView() {
   const scan = state.scan;
   const audit = state.mail_audit?.latest;
   return `
-    ${heading(views.mail, publicView ? `${state.mail.length} 条已关联稿件的来信摘要` : "MailMaster 本地缓存",
+    ${heading(views.mail, "MailMaster 本地缓存",
       button("立即检查", "scan", { glyph: "sync", style: "primary", disabled: scanInProgress }))}
-    ${publicView ? "" : `<div class="panel mail-meta">
+    <div class="panel mail-meta">
       <span class="mail-glyph tone-green">${icon("mail")}</span>
       <div><strong>${scan?.stores ? `已读取 ${scan.stores} 份邮箱缓存` : "等待首次检查"}</strong>
         <p class="fine">${scan?.checked_at ? `上次成功检查 ${escape(localMoment(scan.checked_at))}（香港时间）` : "检查后会在这里列出来信。"}${scan?.screened ? ` · 扫描 ${scan.screened.toLocaleString("zh-CN")} 条缓存记录` : ""}</p>
@@ -515,17 +618,16 @@ function mailView() {
         ${audit.history_only ? ` · ${audit.history_only} 封保留历史证据` : ""}
         ${audit.discrepancies ? ` · ${audit.discrepancies} 封需进一步核对` : ""}` : ""}
       ${audit.events ? ` · 补入 ${audit.events} 封` : ""}${audit.submissions ? ` · 补建 ${audit.submissions} 次投稿` : ""}</div>`
-      : state.mail_audit?.new ? `<div class="callout mail-audit"><strong>历史补检</strong> · 恢复 ${state.mail_audit.new} 封投稿相关来信${state.mail_audit.duplicates ? ` · 识别 ${state.mail_audit.duplicates} 封转发副本` : ""}</div>` : ""}`}
+      : state.mail_audit?.new ? `<div class="callout mail-audit"><strong>历史补检</strong> · 恢复 ${state.mail_audit.new} 封投稿相关来信${state.mail_audit.duplicates ? ` · 识别 ${state.mail_audit.duplicates} 封转发副本` : ""}</div>` : ""}
     <section class="panel table-panel" aria-label="投稿邮件">
       <div class="table-filters mail-controls">
-        <label class="search">${icon("search")}<input id="mail-search" type="search" aria-label="搜索邮件" placeholder="${publicView ? "搜索题名、期刊或邮件类别" : "搜索主题、期刊或稿号"}" value="${escape(mailFilter.query)}"></label>
+        <label class="search">${icon("search")}<input id="mail-search" type="search" aria-label="搜索邮件" placeholder="搜索主题、期刊或稿号" value="${escape(mailFilter.query)}"></label>
         <select id="mail-category" aria-label="筛选邮件">${selectOptions(
-          publicView ? [["action", "决定与操作"]]
-            : [["action", "决定与操作"], ["linked", "已关联稿件"], ["unlinked", "待匹配稿件"]], mailFilter.category, "全部来信"
+          [["action", "决定与操作"], ["linked", "已关联稿件"], ["unlinked", "待匹配稿件"]], mailFilter.category, "全部来信"
         )}</select>
         <select id="mail-order" aria-label="邮件排序">${selectOptions([["date", "按来信日期"], ["found", "按发现顺序"]], mailFilter.order)}</select>
       </div>
-      ${publicView ? "" : '<div id="mail-tabs" class="tabs" aria-label="邮件范围"></div>'}
+      <div id="mail-tabs" class="tabs" aria-label="邮件范围"></div>
       <div id="mail-types" class="mail-type-filters" role="group" aria-label="按处理事项筛选"></div>
       <div id="mail-results"></div>
     </section>`;
@@ -780,7 +882,7 @@ function worksView() {
         </div>
         <div class="work-controls">
           <label class="search">${icon("search")}<input id="work-search" type="search" aria-label="搜索稿件"
-            placeholder="${publicView ? "搜索题名或期刊" : "搜索题名、期刊或稿号"}" value="${escape(workFilter.query)}"></label>
+            placeholder="搜索题名、期刊或稿号" value="${escape(workFilter.query)}"></label>
           <select id="work-scope" aria-label="筛选稿件状态">${selectOptions(
             [["active", "在途"], ["review", "审稿中"], ["action", "待办"], ["closed", "已结束或归档"]],
             workFilter.scope, "全部稿件"
@@ -1375,7 +1477,7 @@ function journalRosterItem(row) {
   return `<div class="journal-roster-item">
     <div class="journal-roster-record">${button(label, "record", { id: row.id, style: "journal-roster-title" })}
       <span class="fine">${escape(state.statuses[row.status].label)}</span></div>
-    ${publicView ? "" : names ? `<div class="journal-author-list">${names}${hints.length ? `<span class="fine">${hints.join(" · ")}</span>` : ""}</div>` : '<span class="fine">作者名单待核实</span>'}
+    ${names ? `<div class="journal-author-list">${names}${hints.length ? `<span class="fine">${hints.join(" · ")}</span>` : ""}</div>` : '<span class="fine">作者名单待核实</span>'}
   </div>`;
 }
 
@@ -1389,7 +1491,7 @@ function journalRoster({ attempts, active }) {
   const history = rejected.filter(row => !lead.includes(row));
   const details = (label, rows) => rows.length ? `<details class="journal-roster-history"${journalFilter.author ? " open" : ""}>
     <summary>${label}（${rows.length}）</summary>${rows.map(journalRosterItem).join("")}</details>` : "";
-  return lead.map(journalRosterItem).join("") + details(publicView ? "拒稿记录" : "拒稿作者名单", history)
+  return lead.map(journalRosterItem).join("") + details("拒稿作者名单", history)
     + (journalFilter.author ? details("其他关联投稿", other.filter(row => !lead.includes(row))) : "");
 }
 
@@ -1430,9 +1532,9 @@ function journalsView() {
       <div class="table-filters">
         <label class="search">${icon("search")}<input id="journal-search" type="search" aria-label="搜索期刊指标"
           placeholder="搜索期刊、ISSN、分区或学科" value="${escape(journalFilter.query)}"></label>
-        ${publicView ? "" : `<select id="journal-author" aria-label="按作者筛选投稿">${selectOptions(
+        <select id="journal-author" aria-label="按作者筛选投稿">${selectOptions(
           journalAuthorOptions(), journalFilter.author, "全部作者"
-        )}</select>`}
+        )}</select>
         <select id="journal-activity" aria-label="筛选在投期刊">${selectOptions(
           [["active", "仅有在投"]], journalFilter.activity, "全部期刊"
         )}</select>
@@ -1440,7 +1542,7 @@ function journalsView() {
           ["jif-desc", "IF 从高到低"], ["jif-asc", "IF 从低到高"], ["title", "期刊名称"],
         ], journalFilter.sort)}</select>
       </div>
-      ${publicView ? "" : '<div class="journal-roster-legend fine"><span>† 共一　* 通讯</span><span id="journal-author-results" role="status"></span></div>'}
+      <div class="journal-roster-legend fine"><span>† 共一　* 通讯</span><span id="journal-author-results" role="status"></span></div>
       <div id="journal-results"></div>
     </section>`;
 }
@@ -1495,10 +1597,8 @@ function renderJournals() {
   const ascending = journalFilter.sort === "jif-asc";
   const impactSortAction = byImpact && !ascending ? "IF 从低到高" : "IF 从高到低";
   const matched = rows.flatMap(row => row.attempts);
-  if (!publicView) {
-    document.querySelector("#journal-author-results").textContent = journalFilter.author
-      ? `${new Set(matched.map(row => row.work_key)).size} 篇关联稿件 · ${matched.length} 次投稿` : "";
-  }
+  document.querySelector("#journal-author-results").textContent = journalFilter.author
+    ? `${new Set(matched.map(row => row.work_key)).size} 篇关联稿件 · ${matched.length} 次投稿` : "";
   document.querySelector("#journal-results").innerHTML = `
     ${page.length ? `<div class="table-scroll"><table class="journal-table">
       <colgroup><col style="width:19%"><col style="width:9%"><col style="width:7%"><col style="width:6%"><col style="width:13%"><col style="width:8%"><col style="width:24%"><col style="width:14%"></colgroup>
@@ -1507,7 +1607,7 @@ function renderJournals() {
         <button type="button" class="button journal-sort-heading" data-action="sort-journal-impact"
           aria-label="JIF ${escape(data.jcr_year)}，切换为${impactSortAction}" title="切换为${impactSortAction}">
           JIF ${escape(data.jcr_year)}${byImpact ? `<span aria-hidden="true"> ${ascending ? "↑" : "↓"}</span>` : ""}</button></th>
-      <th scope="col">JCR 分区</th><th scope="col">中科院大类</th><th scope="col">中信所分区</th><th scope="col">${publicView ? "关联投稿" : "作者名单"}</th>
+      <th scope="col">JCR 分区</th><th scope="col">中科院大类</th><th scope="col">中信所分区</th><th scope="col">作者名单</th>
       <th scope="col">期刊指标<span class="fine"> 中位天数</span></th></tr></thead>
       <tbody>${page.map(entry => {
         const { key, title, item, impact, active, unconfirmed } = entry;
@@ -1570,13 +1670,7 @@ function settings() {
 
 function render() {
   if (!state) return;
-  const runtimeLabel = document.querySelector("#runtime-label");
-  if (runtimeLabel) {
-    runtimeLabel.textContent = publicView ? "GitHub · 公开版"
-      : state.online ? (state.online.connected ? "在线 · 本机已连接" : "在线 · 最近同步") : "本机运行";
-    runtimeLabel.parentElement.classList.toggle("is-offline", Boolean(state.online && !state.online.connected && !publicView));
-    runtimeLabel.parentElement.title = state.online ? `最近同步 ${localMoment(state.online.synced_at)}（香港时间）` : "";
-  }
+  renderRuntimeStatus();
   const focus = document.activeElement;
   const searchId = ["submission-search", "mail-search", "work-search", "journal-search"].includes(focus?.id) ? focus.id : "";
   renderRail();
@@ -1783,15 +1877,15 @@ async function showRecord(id) {
         ${button("编辑资料", "edit", { id: row.id, glyph: "edit" })}
         ${button("整篇稿件时间线", "work-timeline", { value: row.work_key, glyph: "clock" })}
         ${link("下载独立档案", `/api/submissions/${row.id}/archive.md`, { local: true, glyph: "download" })}
-        ${publicView ? "" : recordPortal(row)}
+        ${recordPortal(row)}
       </div>
       <section class="detail-section"><h3>投稿信息</h3>
         <dl class="facts">
-          ${fact("作者身份", publicView ? row.authorship?.label : `${state.authorship_author || "Zhi Chen"} · ${row.authorship?.label || "待核实"}`)}
+          ${fact("作者身份", `${state.authorship_author || "Zhi Chen"} · ${row.authorship?.label || "待核实"}`)}
           ${fact("投稿日期", row.submitted_on)}
           ${fact("平台状态日期", provenance)}
           ${fact("状态原文", row.status_label)}
-          ${publicView ? "" : fact("投稿人", row.owner)}
+          ${fact("投稿人", row.owner)}
           ${fact("文章类型", row.article_type)}
           ${fact("截止日期", row.deadline)}
           ${row.corroborated_on && !row.status_on ? fact("来信佐证日期", row.corroborated_on) : ""}
@@ -1802,7 +1896,7 @@ async function showRecord(id) {
           <p class="fine">${escape(row.author_roster.source)}</p>
           ${row.author_roster.note ? `<p class="fine">${escape(row.author_roster.note)}</p>` : ""}
         </div>` : ""}
-        ${publicView ? "" : `<div class="button-row detail-actions">
+        ${`<div class="button-row detail-actions">
           ${button("编辑作者身份", "edit-authorship", { id: row.id, style: "small" })}
           ${row.authorship_document
             ? (state.online ? '<span class="fine">署名件已在本机归档</span>' :
@@ -1813,7 +1907,7 @@ async function showRecord(id) {
         ${row.notes ? `<p class="note-text" style="margin-top:10px">${escape(row.notes)}</p>` : ""}
       </section>
       ${publicationDetails(row)}
-      ${publicView ? "" : authorAccountDetails(row) + recordChecks(row.id)}
+      ${authorAccountDetails(row) + recordChecks(row.id)}
       ${related.length ? `<section class="detail-section"><h3>同稿其他投稿</h3>
         <div class="related-list">${related.map(other => `<div class="button-row">
           <button type="button" class="text-button" data-action="record" data-id="${other.id}">${escape(other.journal || state.platforms[other.platform].name)}</button>
@@ -2192,23 +2286,42 @@ function showMail(id) {
   const linked = item.submission_id ? getRecord(item.submission_id) : null;
   const pending = item.state === "pending";
   const type = mailType(item);
+  const issue = state.mail_audit?.latest?.issues?.find(issue => issue.id === item.id);
   if (publicView) {
-    showModal("投稿来信摘要", `<h3>${escape(item.event_label)}</h3>
-      <p>${escape(item.title)}</p>
+    const review = state.mail_reviews?.[item.id];
+    showModal("投稿邮件", `<div class="fields">
+      <h3 lang="en">${escape(item.subject)}</h3>
       <dl class="facts">
-        ${fact("来信日期", localMoment(item.sent_at))}
-        ${item.journal ? fact("期刊", item.journal) : ""}
-        ${type ? fact("类别", mailTypes[type][0]) : ""}
-        ${item.deadline ? fact("截止日期", item.deadline) : ""}
+        ${fact("邮件日期", localMoment(item.sent_at))}
+        ${fact("发件域名", item.domain)}
+        ${item.folder ? fact("缓存文件夹", item.folder) : ""}
+        ${item.evidence ? fact("日期和内容来源", item.evidence) : ""}
+        ${fact("识别到的期刊", item.journal)}
+        ${fact("识别到的稿号", item.manuscript_no)}
+        ${item.deadline ? fact("识别到的截止日期", item.deadline) : ""}
+        ${type ? fact("处理事项", mailTypes[type][0]) : ""}
+        ${item.action_detail ? fact("邮件要求", item.action_detail) : ""}
       </dl>
-      ${item.suggested_status ? pill(item.suggested_status) : ""}
+      ${item.title ? `<div class="callout">${escape(item.title)}</div>` : ""}
+      ${issue ? `<p class="callout">最近复核 · ${escape(issue.reason)}</p>` : ""}
+      ${review ? `<section class="callout">
+        <strong>${escape(review.label)}</strong>
+        <p>${escape(review.note)}</p>
+        <time class="fine" datetime="${escape(review.checked_at)}">${escape(localMoment(review.checked_at))}</time></section>` : ""}
+      ${item.suggested_status ? `<div class="button-row"><span class="fine">邮件建议状态</span>${pill(item.suggested_status)}</div>` : ""}
+      ${item.match_reason ? `<p class="fine">匹配依据 · ${escape(item.match_reason)}</p>` : ""}
+      ${item.review_reason ? `<p class="callout">待核对原因 · ${escape(item.review_reason)}</p>` : ""}
+      ${pending ? '<p class="fine">这封来信等待在本机版关联投稿或确认入时间线。</p>' : `<p class="fine">${item.state === "applied"
+        ? `${item.work_key ? "已归入整篇稿件的时间线" : item.auto_applied ? "已自动加入投稿时间线" : "已加入投稿时间线"}`
+        : "这封来信已忽略。"}</p>`}
       <footer class="dialog-footer">
+        ${button("复制主题", "copy-subject", { id: item.id, style: "ghost" })}
         ${linked ? button("查看投稿", "view-from-mail", { id: linked.id, style: "primary" })
-          : button("查看稿件时间线", "work-from-mail", { value: item.work_key, style: "primary" })}
-      </footer>`);
+          : item.work_key ? button("查看稿件时间线", "work-from-mail", { value: item.work_key, style: "primary" })
+            : ""}
+      </footer></div>`);
     return;
   }
-  const issue = state.mail_audit?.latest?.issues?.find(issue => issue.id === item.id);
   showModal("核对投稿邮件", `
     <form id="mail-form" class="fields">
       <input type="hidden" name="id" value="${item.id}">
@@ -2660,15 +2773,18 @@ document.addEventListener("keydown", event => {
 menu.innerHTML = icon("menu");
 menu.addEventListener("click", () => setMenu(!rail.classList.contains("is-open")));
 load().catch(error => {
-  main.innerHTML = `<div class="panel empty"><p>${escape(error.message || "无法读取投稿台账。")}</p>
-    <button type="button" class="button" id="reload">重新载入</button></div>`;
-  document.querySelector("#reload").addEventListener("click", () => window.location.reload());
+  renderRuntimeStatus();
+  showLoadError(error);
 });
 function refreshWhenIdle(allowButtonFocus = false) {
+  if (connectionStatus !== "online") {
+    scheduleReconnect();
+    return;
+  }
   const focused = document.activeElement;
   const busyControl = allowButtonFocus ? "input, select, textarea" : "input, select, textarea, button, a";
   if (!document.hidden && !modal.open && !drawer.open && !scanInProgress &&
-      !focused?.matches(busyControl)) load().catch(() => {});
+      !focused?.matches(busyControl)) load({ background: true }).catch(() => {});
 }
 document.addEventListener("visibilitychange", () => refreshWhenIdle(true));
 setInterval(refreshWhenIdle, 120_000);
